@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Biriba Game</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js';
+    import { getDatabase, ref, set, get, onValue, update } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js';
+
+    // Your web app's Firebase configuration
+// For Firebase JS SDK v7.20.0 and later, measurementId is optional
+const firebaseConfig = {
+  apiKey: "AIzaSyBSpMtjkrhm0m-XHF_gitmQ8_R7Ao4yUS0",
+  authDomain: "biriba-claude.firebaseapp.com",
+  databaseURL: "https://biriba-claude-default-rtdb.firebaseio.com",
+  projectId: "biriba-claude",
+  storageBucket: "biriba-claude.firebasestorage.app",
+  messagingSenderId: "499017543053",
+  appId: "1:499017543053:web:63e87ba6d75fc4b5e2e1c4",
+  measurementId: "G-PPL8SQ85PW"
+};
+
+    const app = initializeApp(firebaseConfig);
+    const db = getDatabase(app);
+
+    // Game constants
+    const SUITS = ['♠', '♥', '♦', '♣'];
+    const RANKS = ['A','2','3','4','5','6','7','8','9','10','J','Q','K'];
+    
+    const getCardValue = (r) => {
+      if(r==='JOKER')return 30;
+      if(r==='2')return 20;
+      if(r==='A')return 15;
+      if(['8','9','10','J','Q','K'].includes(r))return 10;
+      return 5;
+    };
+
+    const createDeck = () => {
+      const deck = [];
+      for(let i=0;i<2;i++){
+        SUITS.forEach(s=>RANKS.forEach(r=>deck.push({suit:s,rank:r,id:`${s}-${r}-${i}`})));
+        deck.push({suit:'JOKER',rank:'JOKER',id:`J${i}a`});
+        deck.push({suit:'JOKER',rank:'JOKER',id:`J${i}b`});
+      }
+      return deck;
+    };
+
+    const shuffle = (a) => {
+      const arr=[...a];
+      for(let i=arr.length-1;i>0;i--){
+        const j=Math.floor(Math.random()*(i+1));
+        [arr[i],arr[j]]=[arr[j],arr[i]];
+      }
+      return arr;
+    };
+
+    // Game class
+    class Game {
+      constructor() {
+        this.gameId = '';
+        this.playerId = Math.random().toString(36).substr(2,9);
+        this.playerName = '';
+        this.state = null;
+        this.selected = [];
+        this.msg = '';
+        this.copied = false;
+      }
+
+      async init() {
+        const params = new URLSearchParams(window.location.search);
+        const gid = params.get('game');
+        if(gid){
+          this.gameId = gid;
+          const snap = await get(ref(db,`games/${gid}`));
+          if(!snap.val())await this.createGame(gid);
+        }else{
+          const newId = Math.random().toString(36).substr(2,9);
+          this.gameId = newId;
+          window.history.pushState({},'',`?game=${newId}`);
+          await this.createGame(newId);
+        }
+        onValue(ref(db,`games/${this.gameId}`),(s)=>{
+          this.state=s.val();
+          this.render();
+        });
+      }
+
+      async createGame(id){
+        await set(ref(db,`games/${id}`),{
+          players:{},teams:{A:[],B:[]},state:'lobby',deck:[],hands:{},
+          biribakis:{A:[],B:[]},discardPile:[],trumpSuit:null,melds:{A:[],B:[]},
+          scores:{A:0,B:0},roundScores:{A:0,B:0},currentPlayerIndex:0,
+          hasBiribaki:{},hasPickedBiribaki:{A:false,B:false},gameLog:[],createdAt:Date.now()
+        });
+      }
+
+      async upd(updates){await update(ref(db,`games/${this.gameId}`),updates);}
+
+      async join(name,team){
+        if(!name.trim()){this.msg='Enter name';this.render();return;}
+        let t=team;
+        if(this.state.teams.A.length>=2&&team==='A')t='B';
+        if(this.state.teams.B.length>=2&&team==='B')t='A';
+        if(this.state.teams[t].length>=2){this.msg='Teams full';this.render();return;}
+        await this.upd({
+          [`players/${this.playerId}`]:{id:this.playerId,name},
+          [`teams/${t}`]:[...this.state.teams[t],this.playerId],
+          gameLog:[...this.state.gameLog,{msg:`${name} joined ${t}`,time:Date.now()}]
+        });
+        this.playerName=name;
+        this.msg='';
+      }
+
+      async start(){
+        if(this.state.teams.A.length!==2||this.state.teams.B.length!==2){
+          this.msg='Need 2 per team';this.render();return;
+        }
+        const deck=shuffle(createDeck());
+        const hands={};
+        const biribakis={A:[],B:[]};
+        let idx=0;
+        const pids=[...this.state.teams.A,...this.state.teams.B];
+        pids.forEach(p=>{hands[p]=deck.slice(idx,idx+11);idx+=11;});
+        biribakis.A=deck.slice(idx,idx+11);idx+=11;
+        biribakis.B=deck.slice(idx,idx+11);idx+=11;
+        const trump=deck[idx];
+        const ts=trump.suit==='JOKER'?null:trump.suit;
+        await this.upd({
+          state:'playing',deck:deck.slice(idx+1),hands,biribakis,
+          discardPile:[trump],trumpSuit:ts,melds:{A:[],B:[]},
+          roundScores:{A:0,B:0},hasBiribaki:{},hasPickedBiribaki:{A:false,B:false},
+          currentPlayerIndex:0,gameLog:[...this.state.gameLog,{msg:`Start! Trump:${ts||'None'}`,time:Date.now()}]
+        });
+      }
+
+      get myTeam(){return this.state.teams.A.includes(this.playerId)?'A':this.state.teams.B.includes(this.playerId)?'B':null;}
+      get isMyTurn(){const pids=Object.keys(this.state.players);return pids[this.state.currentPlayerIndex]===this.playerId;}
+      getMin(){const s=this.state.scores[this.myTeam];return s>=3050?125:s>=2050?95:s>=1050?75:0;}
+      
+      isValidRun(cards){
+        if(cards.length<3)return false;
+        const nw=cards.filter(c=>c.rank!=='JOKER'&&c.rank!=='2');
+        if(nw.length===0)return false;
+        const suit=nw[0].suit;
+        if(!nw.every(c=>c.suit===suit))return false;
+        const order=['A','2','3','4','5','6','7','8','9','10','J','Q','K'];
+        const pos=nw.map(c=>order.indexOf(c.rank)).sort((a,b)=>a-b);
+        const wilds=cards.length-nw.length;
+        let needed=0;
+        for(let i=1;i<pos.length;i++)needed+=pos[i]-pos[i-1]-1;
+        return needed<=wilds;
+      }
+
+      calcVal(cards){return cards.reduce((s,c)=>s+getCardValue(c.rank),0);}
+      isBiriba(cards){return cards.length>=7;}
+      isClean(cards){return!cards.some(c=>c.rank==='JOKER'||(c.rank==='2'&&cards.filter(x=>x.rank!=='2'&&x.rank!=='JOKER').some(x=>x.suit!==c.suit)));}
+
+      async draw(){
+        if(!this.isMyTurn)return;
+        if(this.state.deck.length===0){await this.endRound();return;}
+        const nd=[...this.state.deck];
+        const card=nd.pop();
+        await this.upd({
+          deck:nd,[`hands/${this.playerId}`]:[...this.state.hands[this.playerId],card],
+          gameLog:[...this.state.gameLog,{msg:`${this.playerName} drew`,time:Date.now()}]
+        });
+      }
+
+      async takePile(){
+        if(!this.isMyTurn||this.state.discardPile.length===0)return;
+        await this.upd({
+          [`hands/${this.playerId}`]:[...this.state.hands[this.playerId],...this.state.discardPile],
+          discardPile:[],gameLog:[...this.state.gameLog,{msg:`${this.playerName} took pile`,time:Date.now()}]
+        });
+      }
+
+      async meld(){
+        if(!this.isMyTurn||this.selected.length<3){this.msg='Select 3+';this.render();return;}
+        const cards=this.selected.map(i=>this.state.hands[this.playerId][i]);
+        if(!this.isValidRun(cards)){this.msg='Invalid';this.render();return;}
+        const melds=this.state.melds[this.myTeam];
+        if(melds.length===0){
+          let val=this.calcVal(cards)+melds.filter(m=>this.isBiriba(m.cards)).length*100;
+          if(val<this.getMin()){this.msg=`Need ${this.getMin()}`;this.render();return;}
+        }
+        const m={cards:[...cards],id:Date.now()};
+        const nh=this.state.hands[this.playerId].filter((_,i)=>!this.selected.includes(i));
+        await this.upd({
+          [`hands/${this.playerId}`]:nh,[`melds/${this.myTeam}`]:[...melds,m],
+          gameLog:[...this.state.gameLog,{msg:`${this.playerName} melded`,time:Date.now()}]
+        });
+        this.selected=[];this.msg='';
+      }
+
+      async addTo(idx){
+        if(!this.isMyTurn||this.selected.length===0)return;
+        const cards=this.selected.map(i=>this.state.hands[this.playerId][i]);
+        const meld=this.state.melds[this.myTeam][idx];
+        const combo=[...meld.cards,...cards];
+        if(!this.isValidRun(combo)){this.msg='Invalid';this.render();return;}
+        const nh=this.state.hands[this.playerId].filter((_,i)=>!this.selected.includes(i));
+        const nm=[...this.state.melds[this.myTeam]];
+        nm[idx]={...meld,cards:combo};
+        await this.upd({
+          [`hands/${this.playerId}`]:nh,[`melds/${this.myTeam}`]:nm,
+          gameLog:[...this.state.gameLog,{msg:`${this.playerName} added`,time:Date.now()}]
+        });
+        this.selected=[];
+      }
+
+      async discard(idx){
+        if(!this.isMyTurn)return;
+        const card=this.state.hands[this.playerId][idx];
+        const nh=this.state.hands[this.playerId].filter((_,i)=>i!==idx);
+        const upds={[`hands/${this.playerId}`]:nh,discardPile:[...this.state.discardPile,card]};
+        if(nh.length===0&&!this.state.hasBiribaki[this.playerId]){
+          const biribas=this.state.melds[this.myTeam].filter(m=>this.isBiriba(m.cards));
+          if(biribas.length>0){
+            upds[`hands/${this.playerId}`]=this.state.biribakis[this.myTeam];
+            upds[`hasBiribaki/${this.playerId}`]=true;
+            upds[`hasPickedBiribaki/${this.myTeam}`]=true;
+            upds.gameLog=[...this.state.gameLog,{msg:`${this.playerName} got biribaki`,time:Date.now()}];
+          }
+        }else if(nh.length===0&&this.state.hasBiribaki[this.playerId]){
+          await this.endRound(this.myTeam,true);return;
+        }
+        const pids=[...this.state.teams.A,...this.state.teams.B];
+        upds.currentPlayerIndex=(this.state.currentPlayerIndex+1)%pids.length;
+        await this.upd(upds);
+        this.selected=[];
+      }
+
+      async endRound(winner=null,done=false){
+        const scores={A:0,B:0};
+        ['A','B'].forEach(t=>{
+          let s=0;
+          this.state.melds[t].forEach(m=>{
+            s+=this.calcVal(m.cards);
+            if(this.isBiriba(m.cards)){
+              const clean=this.isClean(m.cards);
+              const suit=m.cards.find(c=>c.rank!=='JOKER'&&c.rank!=='2').suit;
+              const trump=suit===this.state.trumpSuit;
+              s+=trump?(clean?600:300):(clean?200:100);
+            }
+          });
+          this.state.teams[t].forEach(p=>{
+            if(this.state.hands[p])this.state.hands[p].forEach(c=>s-=getCardValue(c.rank));
+          });
+          if(winner===t&&done)s+=100;
+          if(!this.state.hasPickedBiribaki[t])s-=100;
+          scores[t]=s;
+        });
+        const ns={A:this.state.scores.A+scores.A,B:this.state.scores.B+scores.B};
+        const upds={roundScores:scores,scores:ns};
+        if(ns.A>3500||ns.B>3500){
+          const w=ns.A>ns.B?'A':'B';
+          upds.state='finished';
+          upds.gameLog=[...this.state.gameLog,{msg:`Team ${w} wins!`,time:Date.now()}];
+        }else{
+          upds.state='roundEnd';
+        }
+        await this.upd(upds);
+      }
+
+      share(){
+        const url=`${window.location.origin}${window.location.pathname}?game=${this.gameId}`;
+        navigator.clipboard.writeText(url);
+        this.copied=true;
+        setTimeout(()=>{this.copied=false;this.render();},2000);
+        this.render();
+      }
+
+      toggle(i){
+        if(this.selected.includes(i))this.selected=this.selected.filter(x=>x!==i);
+        else this.selected.push(i);
+        this.render();
+      }
+
+      renderCard(c,i,click,sel){
+        const red=c.suit==='♥'||c.suit==='♦';
+        return`<div ${click?`onclick="game.toggle(${i})"`:''}class="relative w-14 h-20 rounded border-2 flex-shrink-0 ${sel?'border-blue-500 -translate-y-2':'border-gray-400'} ${red?'text-red-600':'text-black'}bg-white shadow${click?' cursor-pointer':''}"><div class="absolute top-1 left-1 text-xs font-bold">${c.rank}</div><div class="absolute top-1 right-1 text-sm">${c.suit}</div><div class="text-xl mt-7 text-center">${c.suit}</div></div>`;
+      }
+
+      render(){
+        if(!this.state){
+          document.getElementById('root').innerHTML='<div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 flex items-center justify-center"><div class="text-white text-2xl">Loading...</div></div>';
+          return;
+        }
+        let html='';
+        if(this.state.state==='lobby'){
+          html=`<div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 p-4"><div class="max-w-2xl mx-auto bg-white rounded-lg shadow-2xl p-6"><div class="flex items-center justify-between mb-6"><h1 class="text-3xl font-bold text-green-800">Biriba</h1><button onclick="game.share()"class="px-4 py-2 bg-blue-600 text-white rounded">${this.copied?'✓ Copied!':'📋 Copy Link'}</button></div>${!this.myTeam?`<div class="space-y-4"><input type="text"id="pname"placeholder="Name"class="w-full px-4 py-2 border rounded"/><div class="grid grid-cols-2 gap-4"><button onclick="game.join(document.getElementById('pname').value,'A')"${this.state.teams.A.length>=2?'disabled':''}class="px-6 py-3 bg-blue-600 text-white rounded disabled:bg-gray-400">Team A(${this.state.teams.A.length}/2)</button><button onclick="game.join(document.getElementById('pname').value,'B')"${this.state.teams.B.length>=2?'disabled':''}class="px-6 py-3 bg-red-600 text-white rounded disabled:bg-gray-400">Team B(${this.state.teams.B.length}/2)</button></div></div>`:`<div class="space-y-4"><div class="grid grid-cols-2 gap-4"><div class="p-4 bg-blue-100 rounded"><h3 class="font-bold text-blue-800 mb-2">Team A</h3>${this.state.teams.A.map(p=>`<div>${this.state.players[p]?.name}</div>`).join('')}</div><div class="p-4 bg-red-100 rounded"><h3 class="font-bold text-red-800 mb-2">Team B</h3>${this.state.teams.B.map(p=>`<div>${this.state.players[p]?.name}</div>`).join('')}</div></div>${this.state.teams.A.length===2&&this.state.teams.B.length===2?'<button onclick="game.start()"class="w-full px-6 py-3 bg-green-600 text-white rounded font-bold text-lg">Start Game</button>':''}</div>`}${this.msg?`<div class="mt-4 p-3 bg-yellow-100 rounded text-sm">${this.msg}</div>`:''}</div></div>`;
+        }else if(this.state.state==='roundEnd'){
+          html=`<div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 p-4 flex items-center justify-center"><div class="max-w-2xl w-full bg-white rounded-lg shadow-2xl p-6"><h2 class="text-2xl font-bold mb-4 text-center">Round Complete</h2><div class="grid grid-cols-2 gap-4 mb-6"><div class="p-4 bg-blue-100 rounded"><h3 class="font-bold text-blue-800">Team A</h3><p class="text-2xl">+${this.state.roundScores.A}</p><p class="text-xl font-bold">Total:${this.state.scores.A}</p></div><div class="p-4 bg-red-100 rounded"><h3 class="font-bold text-red-800">Team B</h3><p class="text-2xl">+${this.state.roundScores.B}</p><p class="text-xl font-bold">Total:${this.state.scores.B}</p></div></div><button onclick="game.start()"class="w-full px-6 py-3 bg-green-600 text-white rounded font-bold">Next Round</button></div></div>`;
+        }else if(this.state.state==='finished'){
+          const w=this.state.scores.A>this.state.scores.B?'A':'B';
+          html=`<div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 p-4 flex items-center justify-center"><div class="max-w-2xl w-full bg-white rounded-lg shadow-2xl p-6 text-center"><div class="text-6xl mb-4">🏆</div><h2 class="text-3xl font-bold mb-4">Team ${w} Wins!</h2><div class="grid grid-cols-2 gap-4"><div class="p-4 bg-blue-100 rounded"><h3 class="font-bold text-blue-800">Team A</h3><p class="text-3xl font-bold">${this.state.scores.A}</p></div><div class="p-4 bg-red-100 rounded"><h3 class="font-bold text-red-800">Team B</h3><p class="text-3xl font-bold">${this.state.scores.B}</p></div></div></div></div>`;
+        }else{
+          const hand=this.state.hands[this.playerId]||[];
+          html=`<div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 p-2"><div class="max-w-6xl mx-auto"><div class="bg-white rounded shadow p-3 mb-2"><div class="flex justify-between items-center text-sm"><div class="flex gap-4"><div class="text-center"><div class="text-xs text-gray-600">Team A</div><div class="text-lg font-bold text-blue-600">${this.state.scores.A}</div></div><div class="text-center"><div class="text-xs text-gray-600">Team B</div><div class="text-lg font-bold text-red-600">${this.state.scores.B}</div></div></div><div class="text-center"><div class="text-xs text-gray-600">Trump</div><div class="text-2xl">${this.state.trumpSuit||'—'}</div></div><div class="text-center"><div class="text-xs text-gray-600">Min</div><div class="text-lg font-bold">${this.getMin()}</div></div><div class="text-center"><div class="text-xs text-gray-600">Deck</div><div class="text-lg font-bold">${this.state.deck.length}</div></div></div></div><div class="text-center p-2 rounded mb-2 text-sm font-bold ${this.isMyTurn?'bg-green-500 text-white':'bg-gray-300'}">${this.isMyTurn?'🎯 Your Turn':'⏳ Waiting'}</div>${this.isMyTurn?`<div class="bg-white rounded shadow p-3 mb-2"><div class="flex gap-2 flex-wrap text-sm"><button onclick="game.draw()"${this.state.deck.length===0?'disabled':''}class="px-3 py-2 bg-blue-600 text-white rounded disabled:bg-gray-400">Draw</button><button onclick="game.takePile()"${this.state.discardPile.length===0?'disabled':''}class="px-3 py-2 bg-purple-600 text-white rounded disabled:bg-gray-400">Pile(${this.state.discardPile.length})</button><button onclick="game.meld()"${this.selected.length<3?'disabled':''}class="px-3 py-2 bg-green-600 text-white rounded disabled:bg-gray-400">Meld(${this.selected.length})</button></div>${this.msg?`<div class="mt-2 p-2 bg-yellow-100 rounded text-xs">${this.msg}</div>`:''}</div>`:''}<div class="grid grid-cols-2 gap-2 mb-2">${['A','B'].map(t=>`<div class="${t==='A'?'bg-blue-50':'bg-red-50'}rounded p-2"><h3 class="font-bold ${t==='A'?'text-blue-800':'text-red-800'}text-sm mb-1">Team ${t}</h3>${this.state.melds[t].map((m,i)=>`<div class="bg-white p-2 rounded mb-1"><div class="flex gap-1 overflow-x-auto">${m.cards.slice(0,10).map((c,j)=>`<div class="w-10 h-14 flex-shrink-0 border rounded flex flex-col items-center justify-center text-xs"><div class="font-bold">${c.rank}</div><div>${c.suit!=='JOKER'?c.suit:'🃏'}</div></div>`).join('')}${m.cards.length>10?`<div class="text-xs">+${m.cards.length-10}</div>`:''}</div>${this.isBiriba(m.cards)?`<div class="text-xs mt-1 font-bold text-green-600">BIRIBA${this.isClean(m.cards)?'✨':''}</div>`:''}${this.isMyTurn&&this.myTeam===t&&this.selected.length>0?`<button onclick="game.addTo(${i})"class="mt-1 px-2 py-1 bg-green-600 text-white rounded text-xs">Add</button>`:''}</div>`).join('')}</div>`).join('')}</div><div class="bg-white rounded shadow p-2 mb-2"><h3 class="font-bold text-sm mb-1">Discard</h3><div class="flex gap-1 overflow-x-auto">${this.state.discardPile.slice(-5).map((c,i)=>`<div class="w-10 h-14 flex-shrink-0 border rounded flex flex-col items-center justify-center text-xs bg-gray-50"><div class="font-bold">${c.rank}</div><div>${c.suit!=='JOKER'?c.suit:'🃏'}</div></div>`).join('')}</div></div><div class="bg-white rounded shadow p-2"><h3 class="font-bold text-sm mb-1">Hand(${hand.length})</h3><div class="flex gap-1 overflow-x-auto pb-2">${hand.map((c,i)=>this.renderCard(c,i,this.isMyTurn,this.selected.includes(i))).join('')}</div>${this.isMyTurn&&hand.length>0?`<div class="mt-2 pt-2 border-t"><p class="text-xs text-gray-600 mb-2">Discard:</p><div class="flex gap-1 overflow-x-auto">${hand.map((c,i)=>`<button onclick="game.discard(${i})"class="px-2 py-1 bg-red-600 text-white rounded text-xs">${c.rank}${c.suit!=='JOKER'?c.suit:'🃏'}</button>`).join('')}</div></div>`:''}</div><div class="bg-white rounded shadow p-2 mt-2"><h3 class="font-bold text-xs mb-1">Log</h3><div class="space-y-0.5 max-h-20 overflow-y-auto text-xs">${this.state.gameLog.slice(-5).map((l,i)=>`<div>${l.msg}</div>`).join('')}</div></div></div></div>`;
+        }
+        document.getElementById('root').innerHTML=html;
+      }
+    }
+
+    // Initialize game
+    const game = new Game();
+    window.game = game;
+    game.init();
+  </script>
+</body>
+</html>
